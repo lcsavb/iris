@@ -49,14 +49,14 @@ CREATE TABLE outbox.deliveries (
     PRIMARY KEY (event_id, handler_name),
     CHECK (processed_at IS NULL OR failed_at IS NULL)
 );
--- outbox_audit_log: trilha sem payload (ids, handlers_ok, resolution, resolved_by, note)
--- outbox_replay_audit: quem reexecutou qual evento, quando e por quê
+-- outbox.audit_log: trilha sem payload (ids, handlers_ok, resolution, resolved_by, note)
+-- outbox.replay_audit: quem reexecutou qual evento, quando e por quê
 ```
 
 Regras do modelo:
 
 - Uma linha em `outbox.events` existe **só enquanto o evento não está resolvido**. Toda resolução (todos os handlers confirmaram, descarte, resolução manual, expiração) apaga a linha e deixa o registro em `outbox.audit_log`.
-- Cada handler tem sua própria linha em `outbox_deliveries`, com retry e estado independentes.
+- Cada handler tem sua própria linha em `outbox.deliveries`, com retry e estado independentes.
 - `handler_name` é contrato persistido: `[a-z0-9_]{1,64}`. Renomear um handler é adicionar o novo e drenar o antigo.
 
 ### 3.2 Layout da crate
