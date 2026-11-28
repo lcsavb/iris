@@ -19,7 +19,7 @@ Existem dois aplicativos envolvidos, descritos aqui só pelo papel:
 |---|---|
 | Estratégia | **Copiar, não mover.** O app de origem mantém seu código intocado. O app adotante usa a crate primeiro e roda em produção por um tempo. O app de origem troca depois, ou nunca, num PR de refatoração pura. |
 | SQLx | A série 0.x mira **só SQLx 0.9**. Todo SQL é `&'static str`, o que mantém barata uma feature `sqlx-08` futura (§6). |
-| Tabelas | Nomes fixos no schema `core`: `outbox_events`, `outbox_deliveries`, `outbox_audit_log`, `outbox_replay_audit`. Não configurável em 0.x. |
+| Tabelas | Nomes fixos num schema próprio, `outbox`: `outbox.events`, `outbox.deliveries`, `outbox.audit_log`, `outbox.replay_audit`, `outbox.processed_events`. Isola as tabelas da crate e permite permissões por schema. Não configurável em 0.x. |
 | Migrations | Pertencem a cada app. A crate não cria nem altera tabelas; traz SQL de referência e uma verificação de compatibilidade. |
 | Fronteira transacional | `record(conn: &mut PgConnection, ...)`: o envelope entra na transação de quem chama. |
 | Genérico | Tipo do evento, handlers, registro, configuração do relay. |
@@ -31,14 +31,14 @@ Existem dois aplicativos envolvidos, descritos aqui só pelo papel:
 ### 3.1 Tabelas (resumo de `reference_sql/0001_outbox.sql`)
 
 ```sql
-CREATE TABLE core.outbox_events (
+CREATE TABLE outbox.events (
     id UUID PRIMARY KEY, event_type TEXT NOT NULL, schema_version INTEGER NOT NULL DEFAULT 1,
     aggregate_type TEXT NOT NULL, aggregate_id UUID NOT NULL, aggregate_version BIGINT,
     correlation_id UUID, causation_id UUID, payload JSONB NOT NULL,
     occurred_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE TABLE core.outbox_deliveries (
-    event_id UUID NOT NULL REFERENCES core.outbox_events(id) ON DELETE CASCADE,
+CREATE TABLE outbox.deliveries (
+    event_id UUID NOT NULL REFERENCES outbox.events(id) ON DELETE CASCADE,
     handler_name TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,                -- falhas
     lease_expiration_count INTEGER NOT NULL DEFAULT 0,  -- quedas no meio da lease
@@ -55,7 +55,7 @@ CREATE TABLE core.outbox_deliveries (
 
 Regras do modelo:
 
-- Uma linha em `outbox_events` existe **só enquanto o evento não está resolvido**. Toda resolução (todos os handlers confirmaram, descarte, resolução manual, expiração) apaga a linha e deixa o registro em `outbox_audit_log`.
+- Uma linha em `outbox.events` existe **só enquanto o evento não está resolvido**. Toda resolução (todos os handlers confirmaram, descarte, resolução manual, expiração) apaga a linha e deixa o registro em `outbox.audit_log`.
 - Cada handler tem sua própria linha em `outbox_deliveries`, com retry e estado independentes.
 - `handler_name` é contrato persistido: `[a-z0-9_]{1,64}`. Renomear um handler é adicionar o novo e drenar o antigo.
 
@@ -158,14 +158,14 @@ Casos de borda:
 | Evento e versões de schema | trait `OutboxEvent` | o `enum` de eventos e o `impl` |
 | Handlers | trait `Handler<E>`, `HandlerError` | implementações e constantes de nome |
 | Registro | em memória + ligação tardia (handler que também grava eventos) | o que registrar |
-| Tabelas / schema / canal NOTIFY | fixos (`core.outbox_*`, canal `outbox_events`) | migrations |
+| Tabelas / schema / canal NOTIFY | fixos (`outbox.*`, canal `outbox_events`) | migrations |
 | `RelayConfig` | struct, `Default`, `validate()` | de onde ler (env, arquivo) |
 | Listener | `listen_url: Option<String>`; `None` = só polling | URL direta ao Postgres quando houver pooler em modo transação |
 | Terminal / veneno | detecção e marcação | o que fazer: tela, alerta, runbook |
 | Observabilidade | `tracing` com targets estáveis e `sample_gauges()` | heartbeat, sondas de consistência, alertas |
 | Admin | consultas e ações com trilha de auditoria | autorização, DTOs, rótulos, UI |
 | Limpeza | funções de poda e `run_once(cfg)` | laço e horário; poda de tabelas próprias |
-| Marcadores send-then-mark | helpers sobre `core.outbox_processed_events` | marcadores com metadados próprios |
+| Marcadores send-then-mark | helpers sobre `outbox.processed_events` | marcadores com metadados próprios |
 
 Targets de log, que fazem parte do contrato público: `outbox`, `outbox.terminal` (um `error!` por entrega que vira terminal), `outbox_metric`, `outbox.slo.slow`, `outbox.slo.disabled_with_backlog`.
 
@@ -295,7 +295,8 @@ Pré-requisito, independente da crate: fechar os dual-writes mais graves com tra
 | Fase | Conteúdo | Aceite |
 |---|---|---|
 | O0 | Resolver a versão do SQLx: subir o app para 0.9 em mudança própria, ou adicionar a feature `sqlx-08` à crate | build e testes verdes |
-| O1 | Refatoração pura: os módulos internos viram reexports e adaptadores finos (`pub use iris::Handler as ...` com o evento do app). Handlers e produtores não mudam. Nenhuma migration | a suíte existente do outbox passa sem edição; `schema::verify` passa contra o schema de produção; logs e defaults idênticos |
+| O0b | Mover as tabelas para o schema `outbox` em expand/contract. Expand: `CREATE SCHEMA outbox`, `ALTER TABLE ... SET SCHEMA outbox` + `RENAME` (só metadado: índices, FKs e sequências acompanham a tabela) e, no schema antigo, views simples com os nomes antigos, para o release em produção continuar funcionando durante a troca. Contract, em deploy separado: remover as views depois que nenhum código usa os nomes antigos | release antigo e novo passam na suíte do outbox contra o banco migrado (inclusive o `FOR UPDATE SKIP LOCKED` do relay através da view, que precisa de teste próprio); `schema::verify` passa |
+| O1 | Refatoração pura: os módulos internos viram reexports e adaptadores finos (`pub use iris::Handler as ...` com o evento do app). Handlers e produtores não mudam. Nenhuma migration além da O0b | a suíte existente do outbox passa sem edição; `schema::verify` passa contra o schema de produção; logs e defaults idênticos |
 
 Rollback de O1: `git revert` de um PR. Correções de comportamento ficam para PRs separados.
 
